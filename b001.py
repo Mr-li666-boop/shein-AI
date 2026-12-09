@@ -16,6 +16,171 @@ SMALL_PACKAGE_THRESHOLD_MM = {
 }
 
 
+def has_label_number_conflict(package_labels: list[dict]) -> bool:
+    """检查是否有多个未作废的标签编号"""
+    numbers = set()
+
+    for label in package_labels:
+        if label["is_void"]:
+            continue
+
+        material_number = label["material_number"]
+        if isinstance(material_number, str):
+            # 用编号比较规则统一格式，再统计不同的已读编号。
+            numbers.add(normalize_material_number(material_number))
+
+    return len(numbers) >= 2
+
+
+def has_certificate_period_conflict(certificates: list[dict]) -> bool:
+    """判断是否两份未作废证明的编号相同，但有效起始日或截止日不同"""
+    periods_by_number: dict[str, tuple[date, date]] = {}
+
+    for certificate in certificates:
+        if certificate["is_void"]:
+            continue
+
+        number = certificate["material_number"]
+        start = certificate["start"]
+        end = certificate["end"]
+
+        # 本步骤只比较能完整读出并解析的有效期。
+        if not all(isinstance(value, str) for value in (number, start, end)):
+            continue
+
+        try:
+            period = (parse_rule_date(start), parse_rule_date(end))
+        except ValueError:
+            continue
+
+        number = normalize_material_number(number)
+        previous_period = periods_by_number.get(number)
+
+        if previous_period is not None and previous_period != period:
+            return True
+
+        periods_by_number[number] = period
+
+    return False
+
+
+
+
+def audit_b001(task: dict, facts: dict) -> dict:
+
+    """B001 规则的完整审核入口"""
+
+    # task：商品审核任务，包含商家申报信息、规则版本、审核日期等。
+    # facts：从商品材料中提取出来的事实。
+
+
+    metadata = task["metadata"]
+
+    # 根据商家申报的商品信息，判断该商品是否适用 B001 规则，并记录缺失的字段。
+    applicability, missing_fields = check_b001_applicability(metadata)
+
+    if applicability == "not_applicable":
+        return {
+            "applicability": applicability,
+            "label": "pass",
+            "reason_code": "rule_not_applicable",
+        }
+
+    if applicability == "unknown":
+        return {
+            "applicability": applicability,
+            "label": "ambiguous",
+            "missing_fields": missing_fields,
+        }
+
+    #  判断是否有多个未作废的标签编号
+    if has_label_number_conflict(facts.get("package_labels", [])):
+        return {
+            "applicability": applicability,
+            "label": "ambiguous",
+            "reason_code": "label_number_conflict",
+        }
+
+    # 判断是否两份未作废证明的编号相同，但有效起始日或截止日不同
+    if has_certificate_period_conflict(facts.get("certificates", [])):
+        return {
+            "applicability": applicability,
+            "label": "ambiguous",
+            "reason_code": "certificate_period_conflict",
+        }
+
+    # 从商家申报信息中获取商品型号。
+    declared_model = metadata["declared_model"]
+
+    # 从材料事实中获取商品标签上的材料编号。
+    label_number = facts["label_number"]
+
+    # 保留每项检查的结果，方便定位拒绝或不确定的原因。
+    checks = {
+        # 标签位置检查
+        "label_location": check_label_location(
+            task["rule_version"],
+            metadata.get("package_longest_edge_mm"),
+            facts["label_location"],
+        ),
+        # 标签字段检查
+        "label_fields": check_label_fields(
+            declared_model, facts["label_model"], label_number,
+        ),
+        # 证明有效期检查
+        "certificate_period": check_certificate_period(
+            parse_rule_date(task["review_date"]),
+            facts["certificate_start"],
+            facts["certificate_end"],
+        ),
+        # 证明关联检查
+        "certificate_link": check_certificate_link(
+            declared_model, label_number, facts["certificate_number"],
+            facts["covered_models"],
+        ),
+    }
+
+    # 在本节无材料冲突的案例中，已确认的违规优先于证据不足。
+    if "violated" in checks.values():
+        label = "reject"
+    elif "unknown" in checks.values():
+        label = "ambiguous"
+    else:
+        label = "pass"
+
+    return {"applicability": applicability, "label": label, "checks": checks}
+
+
+
+
+def check_b001_applicability(
+    metadata: dict[str, object],
+) -> tuple[Literal["applicable", "not_applicable", "unknown"], list[str]]:
+    """根据商家申报的商品信息，判断该商品是否适用 B001 规则，并记录缺失的字段。"""
+
+    required_values = {
+        "market": "Q",
+        "category": "桌面灯",
+        "power_mode": "可充电",
+    }
+
+    missing_fields = []
+
+    for field, expected in required_values.items():
+        actual = metadata.get(field)
+
+        # 先记下未知字段，继续检查其他条件是否明确不匹配。
+        if actual is None:
+            missing_fields.append(field)
+        elif actual != expected:
+            return "not_applicable", []
+
+    if missing_fields:
+        return "unknown", missing_fields
+
+    return "applicable", []
+
+
 def requires_outer_label(rule_version: str, longest_edge_mm: float) -> bool:
     # 用任务指定的版本查阈值。规则中的“不小于”对应 >=。
     threshold_mm = SMALL_PACKAGE_THRESHOLD_MM[rule_version]
@@ -158,62 +323,3 @@ def check_certificate_link(
         return "unknown"
 
     return "satisfied"
-
-
-if __name__ == "__main__":
-    # 模拟任务中的申报信息。尺寸来自 metadata。
-    task = {
-        "rule_version": "3.1",
-        "metadata": {"package_longest_edge_mm": 90},
-    }
-
-    # 先手动录入材料事实，后面再接图片提取。
-    # 当前商品的标签只位于固定连接到包装的附签上
-    label_location = "fixed_tag_only"
-
-    # 从审核任务的元数据中获取商品包装最长边的长度
-    longest_edge_mm = task["metadata"]["package_longest_edge_mm"]
-
-    # 保持尺寸和材料事实相同，只切换规则版本。
-    for version in ("3.0", task["rule_version"]):
-        result = check_label_location(version, longest_edge_mm, label_location)
-        print(f"B001 {version}，{longest_edge_mm} mm：{result}")
-
-
-    task["metadata"]["declared_model"] = "EDU-753"
-    label = {
-        "model": "edu 753",
-        "material_number": "QLAB-753820",
-    }
-
-    declared_model = task["metadata"]["declared_model"]
-    model_matches = normalize_model(label["model"]) == normalize_model(declared_model)
-    number_is_valid = is_valid_material_number(label["material_number"])
-
-    print(f"标签型号与申报一致：{model_matches}")
-    print(f"材料编号格式正确：{number_is_valid}")
-
-    print(check_label_fields("EDU-753", FieldState.MISSING, "QLAB-753826"))
-    print(check_label_fields("EDU-753", FieldState.UNREADABLE, "QLAB-753826"))
-    print(check_label_fields("EDU-753", FieldState.UNREADABLE, "QLAB-75382O"))
-    print(check_label_fields("EDU-753", "edu 753", "QLAB-753826"))\
-
-
-    task["review_date"] = "2029-07-12"
-    review_date = parse_rule_date(task["review_date"])
-
-    print(check_certificate_period(review_date, "2029-01-01", "2029-07-12"))
-    print(check_certificate_period(review_date, "2029-01-01", "2029-07-11"))
-    print(check_certificate_period(review_date, "2029-01-01", FieldState.UNREADABLE))
-
-    print("-----------------------------------------------")
-
-    print(check_certificate_link(
-        "EDU-753", "QLAB-753826", "QLAB-753826", ["EDU-752", "edu 753"]
-    ))
-    print(check_certificate_link(
-        "EDU-753", "QLAB-753826", "QLAB-753826", ["EDU-75*"]
-    ))
-    print(check_certificate_link(
-        "EDU-753", "QLAB-753826", FieldState.UNREADABLE, ["EDU-753"]
-    ))
